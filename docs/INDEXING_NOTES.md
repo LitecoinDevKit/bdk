@@ -6,9 +6,9 @@ Status: **supporting notes** for integrators — not a roadmap to build a greenf
 
 | Domain | Backend | Maturity |
 | --- | --- | --- |
-| Transparent tip + UTXOs | `bdk_electrum` / `bdk_esplora` / `bdk_bitcoind_rpc` | Production (Electrum-first for Litecoin) |
-| MWEB UTXOs | LIP-0006 P2P via `MwebSyncer` / `TcpMwebPeer` / `PeerPool` | Production (mainnet-validated) |
-| Combined wallet view | Tip seam + parallel `MwebCoinDatabase` | Production |
+| Transparent tip + UTXOs | `bdk_electrum` / `bdk_esplora` / `bdk_bitcoind_rpc` | Shipped (Electrum-first for Litecoin; prototype stack) |
+| MWEB UTXOs | LIP-0006 P2P via `MwebSyncer` / `TcpMwebPeer` / `PeerPool` | Shipped (mainnet-exercised; prototype, not independently audited) |
+| Combined wallet view | Tip seam + parallel `MwebCoinDatabase` | Shipped (prototype) |
 
 Electrum and Esplora forks in this workspace are **transparent-only**. They may decode HogEx for bridge filtering; they do **not** expose an LIP UTXO API. Do not plan on “Esplora-for-MWEB” as a prerequisite to ship.
 

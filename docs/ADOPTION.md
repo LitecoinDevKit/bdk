@@ -2,7 +2,7 @@
 
 Audience: wallet engineers evaluating or integrating **native Rust MWEB** via LitecoinDevKit (LDK).
 
-LDK is a production-grade Litecoin port of BDK with first-class MWEB (typed PSBTv2 maps, peg-in/out, combined balances, LIP-0006 sync). The hard crypto and wallet logic is mainnet-validated; this guide is the low-friction path onto that stack.
+LDK is a Litecoin port of BDK with first-class MWEB (typed PSBTv2 maps, peg-in/out, combined balances, LIP-0006 sync). **Prototype — not independently audited.** Paths have been exercised on mainnet; this guide is the low-friction path onto that stack.
 
 **If you currently embed mwebd, start with [`MIGRATE_FROM_MWEBD.md`](MIGRATE_FROM_MWEBD.md) before this guide.**
 
