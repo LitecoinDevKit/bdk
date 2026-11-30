@@ -41,6 +41,10 @@ download = ["daemon", "electrsd/bitcoind_download", "electrsd/bitcoind_28_2", "e
 litecoin-daemon = ["std", "dep:ureq", "dep:serde", "dep:serde_json", "dep:tempfile", "dep:base64"]
 std = ["bdk_chain/std", "bitcoin/rand-std", "anyhow/std"]
 serde = ["bdk_chain/serde"]
+# Opt-in. Upstream enables this by default so persistence tests can build keychain changesets.
+# Dependents that call `keychain_txout_changesets` enable it explicitly; `default` stays `["std"]`
+# and does not pull the Bitcoin `download` harness.
+miniscript = ["bdk_chain/miniscript"]
 
 [package.metadata.docs.rs]
 no-default-features = true

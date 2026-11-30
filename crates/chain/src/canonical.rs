@@ -145,11 +145,14 @@ impl<A: Anchor> CanonicalTxOut<ChainPosition<A>> {
     /// [`PEGOUT_MATURITY`]: crate::PEGOUT_MATURITY
     ///
     /// If the position is confirmed [`transitively`](ChainPosition::Confirmed::transitively), the
-    /// confirmation height may be an upper bound (see [`confirmation_height_upper_bound`]), so
-    /// this method may return false-negatives.
+    /// number of confirmations may be a lower bound (see [`confirmations_lower_bound`]), so this
+    /// method may return false-negatives.
     ///
-    /// [`confirmation_height_upper_bound`]: ChainPosition::confirmation_height_upper_bound
+    /// [`confirmations_lower_bound`]: ChainPosition::confirmations_lower_bound
     pub fn is_mature(&self, tip: u32) -> bool {
+        // A coinbase or HogEx peg-out can be canonical without us holding an anchor for it (i.e.
+        // it is an ancestor of a canonical tx, or is assumed canonical). It then has no
+        // confirmations, so maturity cannot be proven.
         let maturity = if self.is_on_coinbase {
             COINBASE_MATURITY
         } else if self.is_hogex_pegout {
@@ -157,14 +160,7 @@ impl<A: Anchor> CanonicalTxOut<ChainPosition<A>> {
         } else {
             return true;
         };
-        let conf_height = match self.pos.confirmation_height_upper_bound() {
-            Some(height) => height,
-            // A coinbase or HogEx can be canonical without us holding an anchor for it (i.e. it
-            // is an ancestor of a canonical tx, or is assumed canonical). With no known
-            // confirmation height, maturity cannot be proven.
-            None => return false,
-        };
-        tip.saturating_sub(conf_height) + 1 >= maturity
+        self.pos.confirmations_lower_bound(tip) >= maturity
     }
 
     /// Whether the utxo is/was/will be spendable with chain `tip`.
@@ -181,11 +177,7 @@ impl<A: Anchor> CanonicalTxOut<ChainPosition<A>> {
             return false;
         }
 
-        let conf_height = match self.pos.confirmation_height_upper_bound() {
-            Some(height) => height,
-            None => return false,
-        };
-        if conf_height > tip {
+        if self.pos.confirmations_lower_bound(tip) == 0 {
             return false;
         }
 
@@ -613,10 +605,7 @@ impl<A: Anchor> CanonicalView<A> {
     /// let balance = view.balance(
     ///     indexer.outpoints().iter().map(|(_, op)| *op),
     ///     bdk_chain::taints_unowned(&indexer),
-    ///     |pos: &ChainPosition<_>| {
-    ///         pos.confirmation_height_upper_bound()
-    ///             .is_some_and(|h| tip_height.saturating_sub(h).saturating_add(1) >= 6)
-    ///     },
+    ///     |pos: &ChainPosition<_>| pos.confirmations_lower_bound(tip_height) >= 6,
     ///     |_txout| false,
     /// );
     /// ```

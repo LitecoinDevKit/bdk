@@ -140,7 +140,7 @@ git checkout litecoin && git merge master
 Conflicts should be confined to manifests. If a conflict appears in `.rs` files, that is a signal
 the port is drifting from the alias-only approach and should be corrected rather than patched over.
 
-Last merged upstream base: `7b68d280` (bitcoindevkit/bdk master, 2026-10-22).
+Last merged upstream base: `c5e87cc9` (bitcoindevkit/bdk master, 2026-11-11).
 
 Two spots need manual care on every merge and are not drift:
 
