@@ -29,7 +29,9 @@ fn bdk_mweb_spend_accepted_by_litecoind() {
     .unwrap();
     let book = AddressBook::from_keys(&keys, DEFAULT_GAP_LIMIT, &secp).unwrap();
 
-    let addr = keys.address(2, NetworkKind::Test, &secp).unwrap();
+    let addr = keys
+        .address(2, bdk_testenv::regtest_mweb_hrp(), &secp)
+        .unwrap();
     let mining = env.mine_to_pre_mweb().expect("pre-mweb");
     let peg_in = Amount::from_btc(1.0).unwrap();
     let pegin_tx = env

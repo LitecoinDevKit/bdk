@@ -85,6 +85,10 @@ pub struct MwebCoin {
     /// Output PMMR leaf index when known (from LIP-0006 UTXO sync).
     #[cfg_attr(feature = "serde", serde(default))]
     pub leaf_index: Option<u64>,
+    /// Which master spend key owns this coin. Missing values are external
+    /// (`m/0'/100'/1'`), including every coin stored before Core 24 change keys.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub spend_keychain: crate::keys::SpendKeychain,
 }
 
 impl core::fmt::Debug for MwebCoin {
@@ -103,6 +107,7 @@ impl core::fmt::Debug for MwebCoin {
             .field("block_height", &self.block_height)
             .field("is_pegin", &self.is_pegin)
             .field("leaf_index", &self.leaf_index)
+            .field("spend_keychain", &self.spend_keychain)
             .finish()
     }
 }
@@ -118,6 +123,7 @@ impl PartialEq for MwebCoin {
             && self.block_height == other.block_height
             && self.is_pegin == other.is_pegin
             && self.leaf_index == other.leaf_index
+            && self.spend_keychain == other.spend_keychain
             && crate::secret::ct_eq32(&self.blind, &other.blind)
             && crate::secret::ct_eq32(&self.shared_secret, &other.shared_secret)
             && crate::secret::ct_eq32_opt(&self.spend_key, &other.spend_key)
@@ -198,6 +204,9 @@ impl MwebCoin {
 pub struct MwebCoinDatabase {
     coins: BTreeMap<[u8; 32], MwebCoin>,
     spent: BTreeMap<[u8; 32], MwebCoin>,
+    /// Next Core 24 internal change index. `0` means "not loaded", which
+    /// [`Self::internal_next_change`] reports as 2.
+    internal_next_change: u32,
     #[cfg(feature = "persist")]
     staged: ChangeSet,
     #[cfg(feature = "persist")]
@@ -205,9 +214,28 @@ pub struct MwebCoinDatabase {
 }
 
 impl MwebCoinDatabase {
-    /// Empty database.
+    /// Empty database. The internal change counter starts at 2.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Next index a Core 24 wallet should use for internal change.
+    ///
+    /// Indices 0 and 1 stay reserved. A database that has not allocated change
+    /// reports 2.
+    pub fn internal_next_change(&self) -> u32 {
+        self.internal_next_change.max(2)
+    }
+
+    /// Reserve the next internal change index (`>= 2`) and advance the counter.
+    pub fn allocate_internal_change(&mut self) -> u32 {
+        let index = self.internal_next_change();
+        self.internal_next_change = index.saturating_add(1);
+        #[cfg(feature = "persist")]
+        {
+            self.staged.internal_next_change = Some(self.internal_next_change);
+        }
+        index
     }
 
     /// Insert or replace a coin as unspent.
@@ -447,6 +475,9 @@ impl MwebCoinDatabase {
             self.coins.remove(&id);
             self.spent.insert(id, coin);
         }
+        if let Some(next) = cs.internal_next_change {
+            self.internal_next_change = self.internal_next_change.max(next);
+        }
     }
 
     /// Peek at the currently staged (not yet persisted) changeset.
@@ -487,6 +518,7 @@ mod tests {
             block_height: height,
             is_pegin,
             leaf_index: None,
+            spend_keychain: crate::keys::SpendKeychain::External,
         }
     }
 

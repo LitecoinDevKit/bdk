@@ -655,6 +655,7 @@ mod tests {
                 block_height: Some(10),
                 is_pegin: false,
                 leaf_index: None,
+                spend_keychain: crate::keys::SpendKeychain::External,
             },
         );
         cs

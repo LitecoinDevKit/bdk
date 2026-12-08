@@ -22,6 +22,7 @@ fn sample_coin(id: u8, amount: u64) -> MwebCoin {
         block_height: Some(42),
         is_pegin: false,
         leaf_index: Some(7),
+        spend_keychain: bdk_mweb::SpendKeychain::External,
     }
 }
 
@@ -71,4 +72,29 @@ fn mark_spent_persists_across_reload() {
     let id = sample_coin(1, 50_000).output_id;
     assert_eq!(db.balance(), 0);
     assert!(db.is_spent(&id));
+}
+
+#[test]
+fn internal_change_counter_and_keychain_roundtrip() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut db = MwebCoinDatabase::new();
+    assert_eq!(db.internal_next_change(), 2);
+    let index = db.allocate_internal_change();
+    assert_eq!(index, 2);
+    assert_eq!(db.internal_next_change(), 3);
+    let mut coin = sample_coin(4, 1_000);
+    coin.address_index = index;
+    coin.spend_keychain = bdk_mweb::SpendKeychain::Internal;
+    db.insert(coin.clone());
+    db.take_staged().persist_to_sqlite(&tx).unwrap();
+    tx.commit().unwrap();
+
+    let tx = conn.transaction().unwrap();
+    let loaded = MwebCoinDatabase::from_changeset(ChangeSet::from_sqlite(&tx).unwrap());
+    assert_eq!(loaded.internal_next_change(), 3);
+    assert_eq!(
+        loaded.get(&coin.output_id).unwrap().spend_keychain,
+        bdk_mweb::SpendKeychain::Internal
+    );
 }

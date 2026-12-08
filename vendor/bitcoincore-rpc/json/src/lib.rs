@@ -906,6 +906,21 @@ pub struct Softfork {
     pub active: bool,
 }
 
+/// Result of `getdeploymentinfo`.
+///
+/// Litecoin Core 24 moved the softfork map off `getblockchaininfo`. `0.21`
+/// still returns `softforks` there; this call is the 24.x source and is also
+/// present on 0.21 only if the node is new enough to have the RPC.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct GetDeploymentInfoResult {
+    /// Block the deployments were evaluated at.
+    pub hash: bitcoin::BlockHash,
+    /// Height of `hash`.
+    pub height: u64,
+    /// Deployment name to status. Core 24 uses `buried`, `bip9`, and `bip8`.
+    pub deployments: HashMap<String, Softfork>,
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1101,7 +1116,7 @@ pub struct GetMempoolInfoResult {
     pub full_rbf: Option<bool>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct GetMempoolEntryResult {
     /// Virtual transaction size as defined in BIP 141. This is different from actual serialized
     /// size for witness transactions as witness data is discounted.
@@ -1140,6 +1155,89 @@ pub struct GetMempoolEntryResult {
     /// Whether this transaction is currently unbroadcast (initial broadcast not yet acknowledged by any peers)
     /// Added in Bitcoin Core v0.21
     pub unbroadcast: Option<bool>,
+}
+
+/// Wire shape used after [`fill_mempool_fees`] has supplied a `fees` object.
+#[derive(Deserialize)]
+struct GetMempoolEntryResultDe {
+    #[serde(alias = "size")]
+    vsize: u64,
+    weight: Option<u64>,
+    time: u64,
+    height: u64,
+    #[serde(rename = "descendantcount")]
+    descendant_count: u64,
+    #[serde(rename = "descendantsize")]
+    descendant_size: u64,
+    #[serde(rename = "ancestorcount")]
+    ancestor_count: u64,
+    #[serde(rename = "ancestorsize")]
+    ancestor_size: u64,
+    wtxid: bitcoin::Txid,
+    fees: GetMempoolEntryResultFees,
+    depends: Vec<bitcoin::Txid>,
+    #[serde(rename = "spentby")]
+    spent_by: Vec<bitcoin::Txid>,
+    #[serde(rename = "bip125-replaceable")]
+    bip125_replaceable: bool,
+    unbroadcast: Option<bool>,
+}
+
+impl From<GetMempoolEntryResultDe> for GetMempoolEntryResult {
+    fn from(raw: GetMempoolEntryResultDe) -> Self {
+        Self {
+            vsize: raw.vsize,
+            weight: raw.weight,
+            time: raw.time,
+            height: raw.height,
+            descendant_count: raw.descendant_count,
+            descendant_size: raw.descendant_size,
+            ancestor_count: raw.ancestor_count,
+            ancestor_size: raw.ancestor_size,
+            wtxid: raw.wtxid,
+            fees: raw.fees,
+            depends: raw.depends,
+            spent_by: raw.spent_by,
+            bip125_replaceable: raw.bip125_replaceable,
+            unbroadcast: raw.unbroadcast,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GetMempoolEntryResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        fill_mempool_fees(&mut value).map_err(D::Error::custom)?;
+        let parsed: GetMempoolEntryResultDe =
+            serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(parsed.into())
+    }
+}
+
+/// Core 24 reports mempool fees only under `fees`. Litecoin 0.21 sends that
+/// object and the older top-level `fee` / `modifiedfee` / `ancestorfees` /
+/// `descendantfees` fields. Nodes that predate the object have only the
+/// top-level fields, in BTC. When both are present the object wins, so a
+/// 0.21 `ancestorfees` value counted in litoshis is not reread as BTC.
+fn fill_mempool_fees(value: &mut serde_json::Value) -> Result<(), String> {
+    let obj = value.as_object_mut().ok_or("mempool entry must be an object")?;
+    if obj.contains_key("fees") {
+        return Ok(());
+    }
+    let base = obj.get("fee").cloned().ok_or("mempool entry has neither fees nor fee")?;
+    let modified = obj.get("modifiedfee").cloned().unwrap_or_else(|| base.clone());
+    let ancestor = obj.get("ancestorfees").cloned().unwrap_or_else(|| modified.clone());
+    let descendant = obj.get("descendantfees").cloned().unwrap_or_else(|| modified.clone());
+    obj.insert(
+        "fees".to_string(),
+        serde_json::json!({
+            "base": base,
+            "modified": modified,
+            "ancestor": ancestor,
+            "descendant": descendant,
+        }),
+    );
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]

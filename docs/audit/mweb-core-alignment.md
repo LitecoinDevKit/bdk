@@ -222,3 +222,238 @@ Pre-existing gaps noticed, not from this audit
 | `crates/mweb/tests/core_offcurve_output.rs` | P-1 regression against Core 0.21.5.8 |
 | `crates/mweb/examples/scan_mweb_utxo_keys.rs` | mainnet MWEB UTXO-set key and frozen-output census over LIP-0006 |
 | `crates/mweb/examples/scan_mweb_blocks_decode.rs` | mainnet block decode and kernel census over RPC |
+
+## Core 24.x alignment (`8ea37272`)
+
+Audited read-only on 2026-12-07. No Rust in this repo was changed for this section.
+
+Source: `litecoin-project/litecoin` branch `24.x` at
+`8ea37272881ecb70ea788fe1997f9620fb40c473` (`v24.0.1-rc2`,
+2026-12-07 14:37:01 -0500, parent `78ed3b2e81a05df8b86360013f10a7de206d9151`).
+`git ls-remote` of `refs/heads/24.x` returned that same SHA.
+Tag `v24.0.1-rc1` is a different commit,
+`af675c240ceb8f32e9aaaeedd4ecc5d0afdaed46`.
+
+`/Users/indigo/Dev/litecoin-v24-master` is not this commit. It has no `.git`,
+its `litecoind` reports `v24.0.1`, and its descriptor setup still refuses an
+internal MWEB keychain. Do not use it, or its binary, as the 24.x lane.
+
+### PSBT `0x90+` at this commit
+
+Input types in `src/psbt.h`: `0x90` output id, `0x91` commit, `0x92` output
+pubkey, `0x93` input pubkey, `0x94` features, `0x95` signature, `0x96`
+`PSBT_IN_MWEB_ADDR_DESCRIPTOR`, `0x97` amount, `0x98` shared secret, `0x99`
+key-exchange pubkey, `0x9C` extra data. Globals `0x90`–`0x92` and kernel types
+`0x00`–`0x08` are unchanged from the ltcd map this repo already pins.
+**`0x9A` and `0x9B` are not defined.**
+
+`0x96` rules, from the input unserializer:
+
+- A value of exactly 4 bytes is the pre-descriptor address index. It is
+  accepted and ignored.
+- Any other value must be printable ASCII (`0x20`–`0x7e`) and must start with
+  `mweb(`. Otherwise decode throws
+  `MWEB address descriptor must be an ASCII mweb() descriptor`.
+- The field is not allowed in PSBTv0.
+
+An unrecognized input type, which includes `0x9A` and `0x9B`, is stored in the
+input `unknown` map. A duplicate unknown key throws. A single unknown key does
+not. Core will round-trip those bytes and will not treat them as key origins.
+Origins belong in the `mweb(...)` brackets inside `0x96`.
+
+`decodepsbt` sets `outputs[].mweb.unverified` to true when
+`output.IsMWEBSigned()` (`src/rpc/rawtransaction.cpp`). The help text says the
+commitment hides the amount and the address, so the displayed values are only
+what the PSBT states, and the creator of a peg-in kernel can replace that
+output after the transparent inputs are signed.
+
+### `MWEB_SIGNER_NOT_TRUSTED`
+
+`walletprocesspsbt` argument `trust_mweb_signer` is a bool, default false
+(`src/wallet/rpc/spend.cpp`). `PSBTFiller::SignScriptInputs` returns
+`TransactionError::MWEB_SIGNER_NOT_TRUSTED` only when every part of this
+conjunction is true (`src/wallet/psbt_filler.cpp`):
+
+1. `m_opts.sign` is set.
+2. `m_opts.trust_mweb_signer` is false.
+3. `can_sign`: the wallet does not have `WALLET_FLAG_DISABLE_PRIVATE_KEYS`,
+   or it has `WALLET_FLAG_EXTERNAL_SIGNER`.
+4. `has_unsigned_script_input`: some input is not an MWEB input and
+   `PSBTInputSigned` is false.
+5. `PegsInThroughForeignKernel` is true.
+
+`PegsInThroughForeignKernel` is true when any **output** script is an MWEB
+peg-in (`IsMWEBPegin`) whose kernel id is **not** all zeros, and either the
+wallet has no MWEB wallet or `CreatedPeginKernel` is false for that id. A
+zero kernel id is a placeholder and does not trip the check. A placeholder
+signature is void once the real kernel rewrites the script.
+
+`CreatedPeginKernel` searches `m_created_pegin_kernels`, an in-memory deque
+capped at 1000 (`MAX_CREATED_PEGIN_KERNELS` in `src/mweb/mweb_wallet.cpp`).
+The header comment says the list is for the session only: a kernel that is
+no longer listed is treated like one of another signer. `SignMWEBAndStageCoins`
+calls `RememberCreatedPeginKernels` on the kernels that pass created, and
+that happens **before** `SignScriptInputs`. A kernel this `Fill` call just
+created is therefore not foreign. A kernel created in another process, or
+pushed off the 1000-cap, is foreign.
+
+If MWEB inputs are missing spend data, `Fill` returns `OK` with
+`complete = false` before `SignScriptInputs`, so this error is not reached
+on that path.
+
+Milestone 5 mirrors this conjunction. It does not treat "any already-signed
+MWEB output" as the refusal by itself.
+
+### Soft-fork ancestry
+
+Fetched `8ea37272` and tags `v0.21.5.6`, `v0.21.5.7`, and `v0.21.5.8` with
+`git fetch --filter=blob:none`. `git merge-base --is-ancestor` against
+`8ea37272` is false for all of:
+
+- `v0.21.5.8` `ec1b6489a900d09cf5991e220dce089c77a232a2`
+- `v0.21.5.7` `b1150f513f224985f254fe7b9d5772fc2c614e79`
+- `v0.21.5.6` `992c5272e157b0416f3654cdc9bef47e67b7ea6b`
+- empty-pegout commits `b250b016a9166928c0e702d48ecd037a57a489a4` and
+  `67580d6e3521a0f5224eae09971d76872b1e761c`
+- empty-extra-data commits `a399fc4ca73df7418e435d52a993eca44caf0475` and
+  `b4313c34d27ba1a462a478ddb83aa2fd7d05b5df`
+
+The merge-base of `8ea37272` and `v0.21.5.8` is
+`0c471a5f306044cbd2eb230714571f05dd6aaf3c` (2021-03-03,
+`tests: check never active versionbits`). The 0.21.5.x releases are not
+ancestors of this rebase. The rules are still in the tree:
+`src/chainparams.cpp` sets mainnet
+`mweb_pegout_feature_activation_height` to 3,154,440 and
+`mweb_extradata_feature_activation_height` to 3,172,640 (both 0 on regtest).
+`src/mweb/mweb_node.cpp` rejects `bad-mweb-empty-pegout` and
+`bad-mweb-empty-extradata` at and after those heights.
+
+### LIP-0006 rate limit
+
+`AllowMWEBServe` is still in `src/net_processing.cpp`. `NoBan` peers skip it.
+Everyone else draws from one node-wide bucket: 32 tokens
+(`MWEB_SERVE_MAX_TOKENS`), refill 0.5 per second
+(`MWEB_SERVE_REFILL_PER_SECOND`). A request below 1 token is not served.
+Reconnecting does not reset the bucket.
+
+### `mweb(...)` grammar, encodings, checksum, `listdescriptors`
+
+Parser: `src/script/descriptor.cpp`, top level only. Three forms, no whitespace:
+
+- `mweb(master_scan, master_spend, *)` — ranged.
+- `mweb(master_scan, master_spend, <index>)` — one subaddress, decimal index.
+- `mweb(master_scan, subaddr_spend)` — one subaddress, no index.
+
+A two-argument form whose spend expression is an `xpub` or `xprv` (origin
+brackets stripped before the test) is also ranged, even without `,*`.
+A two-argument form whose spend expression is a raw key is the single
+subaddress form.
+
+Each key uses the ordinary descriptor `KEY` expression:
+
+- Optional origin `[` + 8 hex fingerprint digits + zero or more `/NUM` or
+  `/NUM'` or `/NUMh` steps + `]`.
+- Then one of: hex compressed pubkey (66 chars, `02`/`03`) or uncompressed
+  (130 chars, `04`); WIF private key (`DecodeSecret`); or `xpub`/`xprv`
+  plus a path, with a final `/*`, `/*'`, or `/*h` only where a normal
+  descriptor allows it.
+- There is no raw 32-byte hex scalar. A hex string is parsed as a pubkey.
+  The scan argument must then yield a private key at position `-1`
+  (`GetPrivKey`). A pubkey or `xpub` with no private key fails
+  `mweb(): private master_scan_key is needed.` WIF and `xprv` satisfy that.
+  The spend argument may be public or private. The scan provider must not
+  be ranged.
+
+`ToString` of a normalized or public descriptor still writes the scan
+argument as `[origin]` plus `EncodeSecret` (WIF). The spend argument of a
+normalized string is the pubkey provider's normalized form (`xpub` when
+that is what was imported). The private string uses `ToPrivateString` for
+both arguments.
+
+Checksum is the descriptor checksum in that same file (the BIP 380
+construction): `#` plus 8 characters from
+`qpzry9x8gf2tvdw0s3jn54khce6mua7l`. The input alphabet and the degree-8
+PolyMod generator are the comments above `DescriptorChecksum`. Characters
+outside that alphabet produce an empty checksum and fail the check.
+`importdescriptors` calls `Parse` with `require_checksum = true`, so a
+missing or wrong checksum is rejected. `AddChecksum` appends `#` plus the
+8 characters.
+
+`listdescriptors` (`src/wallet/rpc/backup.cpp`):
+
+- Unavailable on a non-descriptor wallet.
+- `listdescriptors` and `listdescriptors(false)` call `ToNormalizedString`.
+  The wallet is not unlocked for this. For MWEB the normalized scan
+  argument is still the scan secret (WIF), because that is what
+  `ToStringHelper` emits for `StringType::NORMALIZED`. The spend argument
+  is the normalized public form.
+- `listdescriptors(true)` calls `EnsureWalletIsUnlocked` and
+  `ToPrivateString`. Both arguments are private.
+- Both exports cut the string at the first `#`, replace every `'` with
+  `h`, and append a new `#` checksum. The stored descriptor is not
+  modified. Paste the result into a single-quoted
+  `importdescriptors` argument.
+- `internal` is present for every MWEB descriptor, active or not
+  (`IsMWEBInternal`). For transparent descriptors it is present only on
+  active managers.
+- Ranged descriptors include `range` `[start, max(end - 1, next_index)]`
+  and `next_index`. New MWEB descriptors are constructed with `next_index`
+  2. `GetNewDestination` also forces `next_index` to 2 when it is lower,
+  so indices 0 and 1 stay reserved on each chain.
+
+New wallets (`SetupDescriptorGeneration` in `src/wallet/scriptpubkeyman.cpp`):
+
+- Receive: `mweb(<xprv>/0'/100'/0', <xpub>/0'/100'/1', *)`
+- Change: `mweb(<xprv>/0'/100'/0', <xpub>/0'/100'/2', *)`
+- `mweb_internal` is set on the change descriptor.
+- One scan scalar is shared. Ownership is checked against every descriptor
+  with that scan key, including inactive ones.
+- Legacy wallets keep change at index 0 of `…/1'`. Migration keeps
+  recognizing that historical change (`doc/mweb/migration.md`).
+
+Regtest MWEB HRP at this commit is `rmweb` (`src/chainparams.cpp`,
+`CRegTestParams`). Testnet and signet are `tmweb`. Mainnet is `ltcmweb`.
+
+### `rust-litecoin` `90fc904..2e4577f` (`v24-rmweb`)
+
+Local checkout `/Users/indigo/Dev/rust-litecoin`, compared with
+`git log` and `git merge-base`. The workspace pin
+`90fc9047c0ce7e7fa5b6b470746272230e4ee8d1` is **not** an ancestor of
+`2e4577f49243b9e9bf1dfc904b8e6b6702827aae`. Their merge-base is
+`5a0233712bdefc568fb45d71f42c028e196c4352`.
+
+Commits on `2e4577f` that are not in the pin, all dated 2026-08-17, the
+same day `litecoin-v24-master` was configured:
+
+- `dbf93a1` regtest HRP `rmweb` (the Dec 7 tip also uses `rmweb` on regtest).
+- `a72a9e0` PSBTv2, `0x96` as an ASCII `mweb()` descriptor, 4-byte `0x96`
+  ignored, `0x9A`/`0x9B` no longer emitted. Constants remain so parse still
+  accepts them.
+- `2e4577f` emit `PSBT_OUT_AMOUNT` on MWEB v2 outputs.
+
+Commits on the pin that are not in `2e4577f`:
+
+- `72f07ce` consensus decoding of outputs and blocks.
+- `f72805b` canonical PSBT extract, Core wtxid, combine-by-id.
+- `90fc904` security-policy pointer.
+
+`2e4577f` has no `m/0'/100'/2'`, no `trust_mweb_signer`, and no peg-out
+data-carrier split. Those three exist on `8ea37272` and do not exist in
+the August tree. `v24-rmweb` matches the August PSBT and HRP surface. It
+is not a binding of the December wallet behavior, and checking it out in
+place of `90fc904` would drop `72f07ce` and `f72805b`.
+
+Milestone 4 rebases or merges those lines and bumps the git pin once.
+It does not put a filesystem `path` override in `Cargo.toml`. The `0x96` /
+`0x9A` / `0x9B` PSBT adjustments ride in that same pin bump, not in an
+earlier one.
+
+### Relay defaults recorded for Milestone 2
+
+`src/kernel/mempool_options.h` sets `DEFAULT_ENABLE_REPLACEMENT` to false.
+`src/wallet/wallet.h` sets `DEFAULT_WALLET_RBF` to false.
+`crates/testenv/src/litecoin_regtest.rs` passes `-mempoolreplacement=1`
+since `aba44ddd` ("ltc: add live sync proof and litecoind regtest harness"),
+because `create_and_sign_tx` and `fund_sign_attach_pegin` set sequence
+`0xfffffffd` so a higher-fee conflict can replace an earlier broadcast.
+That is a harness choice. The 24.x node default is replacement off.

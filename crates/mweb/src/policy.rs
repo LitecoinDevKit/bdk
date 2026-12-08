@@ -131,12 +131,74 @@ pub fn check_authored(
     for (script, amount) in pegouts {
         check_pegout(script, *amount)?;
     }
+    // Relay standardness for scripts authoring already accepted. OP_RETURN
+    // peg-outs never reach here; [`check_data_carrier`] is also called directly.
+    check_data_carrier(
+        [],
+        pegouts.iter().map(|(script, _)| script.as_script()),
+        true,
+        100_000,
+    )?;
     check_spend(
         inputs,
         outputs,
         pegouts.iter().map(|(s, _)| s.as_script()),
         fee,
     )
+}
+
+/// Peg-out `OP_RETURN` scripts stay at the pre-relaxation limit, including the
+/// `OP_RETURN` and push opcodes. Core 24's main-chain budget is larger.
+pub const MAX_PEGOUT_OP_RETURN_RELAY: u64 = 83;
+
+/// Core 24 `IsStandardTx` data-carrier rule for a transaction that may peg out.
+///
+/// This is separate from [`check_pegout`], which refuses to author a peg-out
+/// that burns its value. A single peg-out `OP_RETURN` of at most 83 bytes is
+/// relay-standard and still a burn, so authoring and relay are different checks.
+///
+/// `datacarrier_enabled` is `-datacarrier`. `max_datacarrier_bytes` is
+/// `-datacarriersize`. A peg-out data script must be `<= min(that, 83)`.
+/// A peg-out `OP_RETURN` plus any other `OP_RETURN` (transparent or peg-out)
+/// is non-standard. With data carrier disabled, every `OP_RETURN` is rejected.
+pub fn check_data_carrier<'a>(
+    transparent: impl IntoIterator<Item = &'a Script>,
+    pegouts: impl IntoIterator<Item = &'a Script>,
+    datacarrier_enabled: bool,
+    max_datacarrier_bytes: u64,
+) -> Result<(), Error> {
+    let pegout_limit = max_datacarrier_bytes.min(MAX_PEGOUT_OP_RETURN_RELAY);
+    let mut data_outputs = 0u32;
+    let mut pegout_data = false;
+    for script in pegouts {
+        if !script.is_op_return() {
+            continue;
+        }
+        pegout_data = true;
+        data_outputs += 1;
+        if !datacarrier_enabled || script.len() as u64 > pegout_limit {
+            return Err(Error::Policy(
+                "peg-out OP_RETURN exceeds the data-carrier limit".into(),
+            ));
+        }
+    }
+    for script in transparent {
+        if !script.is_op_return() {
+            continue;
+        }
+        data_outputs += 1;
+        if !datacarrier_enabled {
+            return Err(Error::Policy(
+                "OP_RETURN is disabled by -datacarrier=0".into(),
+            ));
+        }
+    }
+    if pegout_data && data_outputs > 1 {
+        return Err(Error::Policy(
+            "a peg-out OP_RETURN must be the only data-carrier output".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a fee below the MWEB minimum for `weight`.
@@ -181,5 +243,41 @@ mod tests {
         assert_eq!(dust_threshold(&p2pkh()), 5_460);
         assert!(check_pegout(&p2wpkh(), 2_939).is_err());
         assert!(check_pegout(&p2wpkh(), 2_940).is_ok());
+    }
+
+    fn op_return(len: usize) -> ScriptBuf {
+        let mut v = vec![0x6au8];
+        v.resize(len.max(1), 0x00);
+        ScriptBuf::from_bytes(v)
+    }
+
+    #[test]
+    fn data_carrier_allows_one_pegout_op_return_that_authoring_refuses() {
+        let peg = op_return(83);
+        assert!(check_pegout(&peg, 1).is_err());
+        assert!(check_data_carrier([], [peg.as_script()], true, 100_000).is_ok());
+    }
+
+    #[test]
+    fn data_carrier_rejects_a_second_op_return() {
+        let peg = op_return(10);
+        let extra = op_return(10);
+        assert!(check_data_carrier([extra.as_script()], [peg.as_script()], true, 100_000).is_err());
+    }
+
+    #[test]
+    fn data_carrier_rejects_pegout_over_83_bytes() {
+        let peg = op_return(84);
+        assert!(check_data_carrier([], [peg.as_script()], true, 100_000).is_err());
+        let tight = op_return(40);
+        assert!(check_data_carrier([], [tight.as_script()], true, 20).is_err());
+    }
+
+    #[test]
+    fn data_carrier_rejects_everything_when_disabled() {
+        let peg = op_return(10);
+        assert!(check_data_carrier([], [peg.as_script()], false, 83).is_err());
+        let bare = op_return(10);
+        assert!(check_data_carrier([bare.as_script()], [], false, 83).is_err());
     }
 }

@@ -10,9 +10,54 @@
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource, Xpriv};
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::{All, PublicKey, Scalar, SecretKey};
-use bitcoin::{Network, NetworkKind};
+use bitcoin::Network;
 
 use crate::error::Error;
+
+/// Which master spend key an output belongs to.
+///
+/// Both legacy wallets and Core 24 receive addresses use [`External`]
+/// (`m/0'/100'/1'`). Core 24 change uses [`Internal`] (`m/0'/100'/2'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
+pub enum SpendKeychain {
+    /// `m/0'/100'/1'`. Legacy change is index 0 on this key.
+    #[default]
+    External = 0,
+    /// `m/0'/100'/2'`. Core 24 change, with its own index counter.
+    Internal = 1,
+}
+
+impl SpendKeychain {
+    /// SQLite / file-store discriminant. `0` is [`External`].
+    pub fn from_discriminant(value: u8) -> Result<Self, Error> {
+        match value {
+            0 => Ok(Self::External),
+            1 => Ok(Self::Internal),
+            _ => Err(Error::Crypto(format!(
+                "unknown MWEB spend keychain {value}"
+            ))),
+        }
+    }
+
+    /// Stored discriminant. [`External`] is `0` so existing rows stay receive keys.
+    pub fn discriminant(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Where a wallet emits MWEB change.
+///
+/// This is wallet policy. Coins only record [`SpendKeychain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChangePolicy {
+    /// Change at [`SpendKeychain::External`] index 0.
+    #[default]
+    Legacy,
+    /// Change on [`SpendKeychain::Internal`], indices 0 and 1 reserved.
+    Core24,
+}
 
 /// Which BIP32 layout to use for master scan/spend keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +115,20 @@ impl MasterKeyScheme {
             ]),
         })
     }
+
+    /// Core 24 internal (change) spend path. Only defined for [`Self::LitecoinCore`].
+    pub fn internal_spend_path(self) -> Result<DerivationPath, Error> {
+        match self {
+            Self::LitecoinCore => Ok(DerivationPath::from(vec![
+                ChildNumber::from_hardened_idx(0)?,
+                ChildNumber::from_hardened_idx(100)?,
+                ChildNumber::from_hardened_idx(2)?,
+            ])),
+            _ => Err(Error::Crypto(
+                "Core 24 internal spend path is only defined for LitecoinCore".into(),
+            )),
+        }
+    }
 }
 
 /// Master scan (`a`) and spend (`b`) secrets for an MWEB account.
@@ -87,6 +146,12 @@ pub struct MasterKeys {
     pub scan_path: DerivationPath,
     /// Full derivation path to the spend key.
     pub spend_path: DerivationPath,
+    /// Core 24 change spend secret at `m/0'/100'/2'`. Absent on legacy layouts.
+    pub change_spend: Option<SecretKey>,
+    /// Path of [`Self::change_spend`].
+    pub change_spend_path: Option<DerivationPath>,
+    /// Which index a wallet should use when it emits change.
+    pub change_policy: ChangePolicy,
 }
 
 /// Best-effort wipe of `scan` and `spend` when the keys go out of scope.
@@ -111,6 +176,12 @@ impl core::fmt::Debug for MasterKeys {
             .field("master_fingerprint", &self.master_fingerprint)
             .field("scan_path", &self.scan_path)
             .field("spend_path", &self.spend_path)
+            .field(
+                "change_spend",
+                &self.change_spend.as_ref().map(|_| "<redacted>"),
+            )
+            .field("change_spend_path", &self.change_spend_path)
+            .field("change_policy", &self.change_policy)
             .finish()
     }
 }
@@ -121,6 +192,9 @@ impl MasterKeys {
     pub fn wipe(&mut self) {
         self.scan.non_secure_erase();
         self.spend.non_secure_erase();
+        if let Some(key) = self.change_spend.as_mut() {
+            key.non_secure_erase();
+        }
     }
 
     /// Derive master keys from a BIP32 seed (typically 16–64 bytes).
@@ -155,7 +229,28 @@ impl MasterKeys {
             master_fingerprint: fingerprint,
             scan_path,
             spend_path,
+            change_spend: None,
+            change_spend_path: None,
+            change_policy: ChangePolicy::Legacy,
         })
+    }
+
+    /// [`from_seed`](Self::from_seed) for [`MasterKeyScheme::LitecoinCore`], plus the
+    /// Core 24 change spend key at `m/0'/100'/2'`.
+    ///
+    /// Existing [`from_seed`](Self::from_seed) wallets stay on [`ChangePolicy::Legacy`].
+    pub fn from_seed_core24(
+        seed: &[u8],
+        network: Network,
+        secp: &Secp256k1<All>,
+    ) -> Result<Self, Error> {
+        let mut keys = Self::from_seed(seed, network, MasterKeyScheme::LitecoinCore, secp)?;
+        let master = Xpriv::new_master(network, seed)?;
+        let path = MasterKeyScheme::LitecoinCore.internal_spend_path()?;
+        keys.change_spend = Some(master.derive_priv(secp, &path)?.private_key);
+        keys.change_spend_path = Some(path);
+        keys.change_policy = ChangePolicy::Core24;
+        Ok(keys)
     }
 
     /// BIP32 [`KeySource`] for the master scan key (`0x9A`).
@@ -178,20 +273,42 @@ impl MasterKeys {
         PublicKey::from_secret_key(secp, &self.spend)
     }
 
-    /// One-time spend secret `b_i` for address index `i` (Core `GetSpendKey`).
+    /// One-time spend secret `b_i` on the external (`…/1'`) spend key.
     pub fn spend_key_at(&self, index: u32) -> Result<SecretKey, Error> {
-        let mi = address_index_tweak(&self.scan, index);
-        let tweak = Scalar::from_be_bytes(mi).map_err(|_| Error::InvalidTweak)?;
-        Ok(self.spend.add_tweak(&tweak)?)
+        self.spend_key_on(SpendKeychain::External, index)
     }
 
-    /// Stealth address pubkeys `(A_i, B_i)` for index `i`.
+    /// One-time spend secret `b_i` on `chain` (Core `GetSpendKey` for that master).
+    pub fn spend_key_on(&self, chain: SpendKeychain, index: u32) -> Result<SecretKey, Error> {
+        let spend = match chain {
+            SpendKeychain::External => &self.spend,
+            SpendKeychain::Internal => self
+                .change_spend
+                .as_ref()
+                .ok_or_else(|| Error::Crypto("no Core 24 internal spend key".into()))?,
+        };
+        let mi = address_index_tweak(&self.scan, index);
+        let tweak = Scalar::from_be_bytes(mi).map_err(|_| Error::InvalidTweak)?;
+        Ok(spend.add_tweak(&tweak)?)
+    }
+
+    /// Stealth address pubkeys `(A_i, B_i)` for index `i` on the external spend key.
     pub fn stealth_pubkeys(
         &self,
         index: u32,
         secp: &Secp256k1<All>,
     ) -> Result<(PublicKey, PublicKey), Error> {
-        let b_i = self.spend_key_at(index)?;
+        self.stealth_pubkeys_on(SpendKeychain::External, index, secp)
+    }
+
+    /// Stealth address pubkeys `(A_i, B_i)` for `chain` at `index`.
+    pub fn stealth_pubkeys_on(
+        &self,
+        chain: SpendKeychain,
+        index: u32,
+        secp: &Secp256k1<All>,
+    ) -> Result<(PublicKey, PublicKey), Error> {
+        let b_i = self.spend_key_on(chain, index)?;
         let b_i_pk = PublicKey::from_secret_key(secp, &b_i);
         // A_i = a · B_i  (Core: Bi.Mul(m_scanSecret))
         let scan_scalar =
@@ -200,16 +317,89 @@ impl MasterKeys {
         Ok((a_i_pk, b_i_pk))
     }
 
-    /// Build a Litecoin MWEB [`Address`](bitcoin::Address) for `index`.
+    /// Build a Litecoin MWEB [`Address`](bitcoin::Address) for external index `index`.
     pub fn address(
         &self,
         index: u32,
-        network: impl Into<NetworkKind>,
+        network: impl Into<bitcoin::address::MwebHrp>,
         secp: &Secp256k1<All>,
     ) -> Result<bitcoin::Address, Error> {
-        let (scan_pk, spend_pk) = self.stealth_pubkeys(index, secp)?;
+        self.address_on(SpendKeychain::External, index, network, secp)
+    }
+
+    /// Canonical `mweb(...)` strings for this key set.
+    ///
+    /// External is always `mweb(scan_sk, spend_sk, *)` on `…/1'`. Core 24 also
+    /// returns the internal descriptor on `…/2'`. A watch-only string is
+    /// [`watch_only_mweb_descriptor`]. These are not miniscript and do not
+    /// expand to Script. Coins stay in [`crate::MwebCoinDatabase`].
+    pub fn mweb_descriptors(
+        &self,
+        network: Network,
+        secp: &Secp256k1<All>,
+    ) -> Result<MwebDescriptorList, Error> {
+        let _ = secp;
+        let external = ranged_secret_descriptor(&self.scan, &self.spend, network)?;
+        let internal = self
+            .change_spend
+            .as_ref()
+            .map(|spend| ranged_secret_descriptor(&self.scan, spend, network))
+            .transpose()?;
+        Ok(MwebDescriptorList { external, internal })
+    }
+
+    /// Build a Litecoin MWEB address for `chain` at `index`.
+    pub fn address_on(
+        &self,
+        chain: SpendKeychain,
+        index: u32,
+        network: impl Into<bitcoin::address::MwebHrp>,
+        secp: &Secp256k1<All>,
+    ) -> Result<bitcoin::Address, Error> {
+        let (scan_pk, spend_pk) = self.stealth_pubkeys_on(chain, index, secp)?;
         Ok(bitcoin::Address::mweb(scan_pk, spend_pk, network))
     }
+}
+
+/// External and, for Core 24, internal ranged `mweb(...)` descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MwebDescriptorList {
+    /// `mweb(scan_sk, external_spend_sk, *)`.
+    pub external: String,
+    /// `mweb(scan_sk, internal_spend_sk, *)` when the key set has `…/2'`.
+    pub internal: Option<String>,
+}
+
+/// `mweb(scan_sk, spend_pk, *)` for a watch-only wallet.
+pub fn watch_only_mweb_descriptor(
+    scan: &SecretKey,
+    spend: &PublicKey,
+    network: Network,
+) -> Result<String, Error> {
+    canonical_ranged(&format!("mweb({},{},*)", wif(scan, network), spend))
+}
+
+fn ranged_secret_descriptor(
+    scan: &SecretKey,
+    spend: &SecretKey,
+    network: Network,
+) -> Result<String, Error> {
+    canonical_ranged(&format!(
+        "mweb({},{},*)",
+        wif(scan, network),
+        wif(spend, network)
+    ))
+}
+
+fn canonical_ranged(body: &str) -> Result<String, Error> {
+    let desc = bitcoin::mweb_descriptor::MwebDescriptor::parse(body)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    desc.to_canonical_string()
+        .map_err(|e| Error::Crypto(e.to_string()))
+}
+
+fn wif(secret: &SecretKey, network: Network) -> String {
+    bitcoin::PrivateKey::new(*secret, network).to_string()
 }
 
 /// Core `SecretKey::FromHash(Hasher(EHashTag::ADDRESS).Append(index).Append(scan_secret))`.
@@ -233,6 +423,7 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use bitcoin::secp256k1::Secp256k1;
+    use bitcoin::NetworkKind;
 
     fn test_keys() -> MasterKeys {
         MasterKeys::from_seed(
@@ -311,11 +502,11 @@ mod tests {
             &secp,
         )
         .unwrap();
-        let addr = keys.address(0, NetworkKind::Test, &secp).unwrap();
+        let addr = keys.address(0, Network::Regtest, &secp).unwrap();
         let encoded = addr.to_string();
         assert!(
-            encoded.starts_with("tmweb1"),
-            "regtest/testnet MWEB HRP, got {encoded}"
+            encoded.starts_with("rmweb1"),
+            "Core 24 regtest MWEB HRP, got {encoded}"
         );
         let parsed = encoded
             .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()

@@ -1674,6 +1674,7 @@ mod tests {
             block_height: Some(1),
             is_pegin: false,
             leaf_index: Some(42),
+            spend_keychain: crate::keys::SpendKeychain::External,
         });
         assert_eq!(db.mark_spent_by_leaf_index(42), Some([9; 32]));
         assert!(db.is_spent(&[9; 32]));
@@ -1815,6 +1816,7 @@ mod tests {
             block_height: Some(9),
             is_pegin: false,
             leaf_index: Some(1),
+            spend_keychain: crate::keys::SpendKeychain::External,
         });
         assert!(db.mark_spent(&[9; 32]));
         let _ = db.take_staged();

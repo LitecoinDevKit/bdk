@@ -25,6 +25,7 @@ fn coin(output_id: [u8; 32], amount: u64, height: u32, is_pegin: bool) -> MwebCo
         block_height: Some(height),
         is_pegin,
         leaf_index: None,
+        spend_keychain: bdk_mweb::SpendKeychain::External,
     }
 }
 

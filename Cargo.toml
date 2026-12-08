@@ -30,4 +30,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)
 
 # Until crates.io publishes litecoin 0.32.8-rc.2 (native PSBTv2 MWEB maps).
 [patch.crates-io]
-litecoin = { git = "https://github.com/LitecoinDevKit/rust-litecoin.git", rev = "90fc9047c0ce7e7fa5b6b470746272230e4ee8d1" }
+litecoin = { git = "https://github.com/LitecoinDevKit/rust-litecoin.git", rev = "8ea7d0e6a19698d664f611a0324227d0cbfba2fd" }

@@ -73,7 +73,7 @@ fn build(
         .skip_relay_policy_checks();
     for i in 0..recipients {
         let addr = keys
-            .address(10 + i as u32, NetworkKind::Test, &secp)
+            .address(10 + i as u32, bdk_testenv::regtest_mweb_hrp(), &secp)
             .unwrap();
         b = b.add_recipient(addr, 10_000);
     }

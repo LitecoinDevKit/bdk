@@ -149,10 +149,31 @@ impl MwebTxBuilder {
 
     /// Build a balanced MWEB transaction (MWEB→MWEB and/or peg-out).
     ///
-    /// Change (if any) goes to `keys.address(change_index, network)`.
+    /// Change (if any) goes to the external spend key at `change_index`.
+    ///
+    /// Legacy wallets pass [`CHANGE_ADDRESS_INDEX`]. Core 24 change uses
+    /// [`Self::finish_on`] with [`crate::keys::SpendKeychain::Internal`].
     pub fn finish(
         self,
         keys: &MasterKeys,
+        change_index: u32,
+        network: NetworkKind,
+        secp: &Secp256k1<All>,
+    ) -> Result<FinishedMwebTx, Error> {
+        self.finish_on(
+            keys,
+            crate::keys::SpendKeychain::External,
+            change_index,
+            network,
+            secp,
+        )
+    }
+
+    /// [`finish`](Self::finish) with an explicit spend keychain for the change output.
+    pub fn finish_on(
+        self,
+        keys: &MasterKeys,
+        change_keychain: crate::keys::SpendKeychain,
         change_index: u32,
         network: NetworkKind,
         secp: &Secp256k1<All>,
@@ -176,7 +197,7 @@ impl MwebTxBuilder {
 
         let mut all_recipients = self.recipients;
         let change_pos = if change_amount > 0 {
-            let change_addr = keys.address(change_index, network, secp)?;
+            let change_addr = keys.address_on(change_keychain, change_index, network, secp)?;
             all_recipients.push((change_addr, change_amount));
             Some(all_recipients.len() - 1)
         } else {
@@ -186,7 +207,7 @@ impl MwebTxBuilder {
         let assembled = assemble_body(
             &self.inputs,
             &all_recipients,
-            change_pos.map(|i| (i, change_index)),
+            change_pos.map(|i| (i, change_index, change_keychain)),
             keys,
             self.fee,
             None, // no peg-in
@@ -230,7 +251,7 @@ pub fn build_pegin(
     let assembled = assemble_body(
         &[],
         &recipients,
-        Some((0, receive_index)), // sole output is owned at receive_index
+        Some((0, receive_index, crate::keys::SpendKeychain::External)),
         keys,
         fee,
         Some(money_to_i64(pegin_amount, "peg-in amount")?),
@@ -301,7 +322,7 @@ struct AssembledBody {
 fn assemble_body(
     input_coins: &[MwebCoin],
     recipients: &[(Address, u64)],
-    owned_output: Option<(usize, u32)>,
+    owned_output: Option<(usize, u32, crate::keys::SpendKeychain)>,
     keys: &MasterKeys,
     fee: u64,
     pegin: Option<i64>,
@@ -322,10 +343,11 @@ fn assemble_body(
         out_blinds.push(switched);
         out_keys.push(sender_key);
 
-        if let Some((pos, index)) = owned_output {
+        if let Some((pos, index, chain)) = owned_output {
             if pos == i {
                 let (t, spend) = shared_secret_and_spend_for_owned(
                     keys,
+                    chain,
                     index,
                     &output
                         .message
@@ -347,6 +369,7 @@ fn assemble_body(
                     block_height: None,
                     is_pegin: pegin.is_some(),
                     leaf_index: None,
+                    spend_keychain: chain,
                 });
             }
         }
@@ -686,6 +709,7 @@ pub fn create_kernel(
 /// Derive shared secret + spend key for an owned output (change / self-send).
 pub fn shared_secret_and_spend_for_owned(
     keys: &MasterKeys,
+    chain: crate::keys::SpendKeychain,
     index: u32,
     ke: &[u8; 33],
     ko: &[u8; 33],
@@ -699,7 +723,7 @@ pub fn shared_secret_and_spend_for_owned(
     let t = crate::hash::secret_from_hash(hashed_pubkey(HashTag::Derive, &shared_point));
     let out_key = crate::hash::secret_from_hash(hashed(HashTag::OutKey, &t));
     let out_key_scalar = Scalar::from_be_bytes(out_key).map_err(|_| Error::InvalidTweak)?;
-    let b_i = keys.spend_key_at(index)?;
+    let b_i = keys.spend_key_on(chain, index)?;
     let expected_ko = PublicKey::from_secret_key(secp, &b_i).mul_tweak(secp, &out_key_scalar)?;
     if expected_ko != ko {
         return Err(Error::Crypto("owned output Ko mismatch".into()));

@@ -127,7 +127,9 @@ fn offcurve_ko_ke_output_does_not_stall_ldk() {
     };
     assert_eq!(serialize(&poison.message), msg_bytes);
 
-    let change_addr = keys.address(3, NetworkKind::Test, &secp).unwrap();
+    let change_addr = keys
+        .address(3, bdk_testenv::regtest_mweb_hrp(), &secp)
+        .unwrap();
     let (change_raw_blind, change_sender, change) =
         create_output(&change_addr, change_value, &secp).unwrap();
     let change_switched = blind_switch(&change_raw_blind, change_value, &secp).unwrap();

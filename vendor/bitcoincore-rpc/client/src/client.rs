@@ -454,8 +454,24 @@ pub trait RpcApi: Sized {
             }
             ret
         } else {
+            // 0.19+ returns a softforks map. Litecoin Core 24 omits the key
+            // entirely; `GetBlockchainInfoResult::softforks` defaults to empty
+            // and deployments are read with `get_deployment_info`.
             serde_json::from_value(raw)?
         })
+    }
+
+    /// Deployment status. Litecoin Core 24 no longer returns this from
+    /// `getblockchaininfo`. `block_hash` `None` asks for the chain tip.
+    fn get_deployment_info(
+        &self,
+        block_hash: Option<&bitcoin::BlockHash>,
+    ) -> Result<json::GetDeploymentInfoResult> {
+        let mut args = Vec::new();
+        if let Some(hash) = block_hash {
+            args.push(into_json(hash)?);
+        }
+        self.call("getdeploymentinfo", &args)
     }
 
     /// Returns the numbers of block in the longest chain.

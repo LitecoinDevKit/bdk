@@ -35,6 +35,17 @@ const V2: &str = "
 ALTER TABLE bdk_mweb_coins ADD COLUMN leaf_index INTEGER;
 ";
 
+const V3: &str = "
+ALTER TABLE bdk_mweb_coins ADD COLUMN spend_keychain INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE bdk_mweb_state (
+    name TEXT PRIMARY KEY NOT NULL,
+    value INTEGER NOT NULL
+) STRICT;
+";
+
+const STATE_TABLE: &str = "bdk_mweb_state";
+const INTERNAL_NEXT_CHANGE: &str = "internal_next_change";
+
 fn init_schemas_table(db_tx: &Transaction<'_>) -> rusqlite::Result<()> {
     db_tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS bdk_schemas (
@@ -127,6 +138,10 @@ fn read_coin(row: &rusqlite::Row<'_>) -> rusqlite::Result<MwebCoin> {
         block_height: row.get::<_, Option<i64>>("block_height")?.map(|h| h as u32),
         is_pegin: row.get::<_, i64>("is_pegin").unwrap_or(0) != 0,
         leaf_index: row.get::<_, Option<i64>>("leaf_index")?.map(|i| i as u64),
+        spend_keychain: crate::keys::SpendKeychain::from_discriminant(
+            row.get::<_, i64>("spend_keychain")? as u8,
+        )
+        .map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
 
@@ -135,10 +150,12 @@ fn upsert_coin(db_tx: &Transaction<'_>, coin: &MwebCoin, spent: bool) -> rusqlit
         &format!(
             "REPLACE INTO {COINS_TABLE} (
                 output_id, commitment, amount, address_index,
-                blind, shared_secret, spend_key, block_height, spent, is_pegin, leaf_index
+                blind, shared_secret, spend_key, block_height, spent, is_pegin, leaf_index,
+                spend_keychain
             ) VALUES (
                 :output_id, :commitment, :amount, :address_index,
-                :blind, :shared_secret, :spend_key, :block_height, :spent, :is_pegin, :leaf_index
+                :blind, :shared_secret, :spend_key, :block_height, :spent, :is_pegin, :leaf_index,
+                :spend_keychain
             )"
         ),
         named_params! {
@@ -153,6 +170,7 @@ fn upsert_coin(db_tx: &Transaction<'_>, coin: &MwebCoin, spent: bool) -> rusqlit
             ":spent": if spent { 1i64 } else { 0i64 },
             ":is_pegin": if coin.is_pegin { 1i64 } else { 0i64 },
             ":leaf_index": coin.leaf_index.map(|i| i as i64),
+            ":spend_keychain": coin.spend_keychain.discriminant() as i64,
         },
     )?;
     Ok(())
@@ -161,15 +179,17 @@ fn upsert_coin(db_tx: &Transaction<'_>, coin: &MwebCoin, spent: bool) -> rusqlit
 impl ChangeSet {
     /// Create / migrate MWEB SQLite tables.
     pub fn init_sqlite_tables(db_tx: &Transaction<'_>) -> rusqlite::Result<()> {
-        migrate_schema(db_tx, SCHEMA_NAME, &[V0, V1, V2])
+        migrate_schema(db_tx, SCHEMA_NAME, &[V0, V1, V2, V3])
     }
 
     /// Load the full coin table into a changeset.
     pub fn from_sqlite(db_tx: &Transaction<'_>) -> rusqlite::Result<Self> {
+        Self::init_sqlite_tables(db_tx)?;
         let mut cs = ChangeSet::default();
         let mut stmt = db_tx.prepare(&format!(
             "SELECT output_id, commitment, amount, address_index, blind, shared_secret,
-                    spend_key, block_height, spent, is_pegin, leaf_index FROM {COINS_TABLE}"
+                    spend_key, block_height, spent, is_pegin, leaf_index, spend_keychain
+             FROM {COINS_TABLE}"
         ))?;
         let rows = stmt.query_map([], |row| {
             let spent: i64 = row.get("spent")?;
@@ -184,6 +204,14 @@ impl ChangeSet {
                 cs.coins.insert(coin.output_id, coin);
             }
         }
+        cs.internal_next_change = db_tx
+            .query_row(
+                &format!("SELECT value FROM {STATE_TABLE} WHERE name = ?1"),
+                [INTERNAL_NEXT_CHANGE],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v as u32);
         Ok(cs)
     }
 
@@ -195,6 +223,12 @@ impl ChangeSet {
         }
         for coin in self.spent.values() {
             upsert_coin(db_tx, coin, true)?;
+        }
+        if let Some(next) = self.internal_next_change {
+            db_tx.execute(
+                &format!("REPLACE INTO {STATE_TABLE}(name, value) VALUES(?1, ?2)"),
+                (INTERNAL_NEXT_CHANGE, next as i64),
+            )?;
         }
         Ok(())
     }

@@ -113,6 +113,9 @@ fn bdk_pegin_then_pegout_roundtrip() {
             .map(|o| (o.value, o.script_pubkey.clone()))
             .collect::<Vec<_>>(),
     );
+    // Core 24 withholds the HogEx from getreceivedbyaddress until peg-out maturity.
+    env.mine_blocks(bdk_testenv::pegout_wallet_credit_extra_blocks(), &mining)
+        .expect("peg-out maturity");
     let received = env
         .rpc
         .call(

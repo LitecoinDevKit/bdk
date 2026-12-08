@@ -7,7 +7,7 @@ use bdk_file_store::Store;
 use bdk_mweb::{MwebCoin, MwebCoinDatabase};
 use bitcoin::secp256k1::Secp256k1;
 
-const MAGIC: &[u8] = b"bdk_mweb_v2";
+const MAGIC: &[u8] = bdk_mweb::MWEB_STORE_MAGIC_V3;
 
 fn sample_coin(id: u8, amount: u64) -> MwebCoin {
     let mut output_id = [0u8; 32];
@@ -25,6 +25,7 @@ fn sample_coin(id: u8, amount: u64) -> MwebCoin {
         block_height: Some(100),
         is_pegin: false,
         leaf_index: None,
+        spend_keychain: bdk_mweb::SpendKeychain::External,
     }
 }
 
@@ -86,4 +87,43 @@ fn mark_spent_persists_across_reload() {
     assert!(db.get(&c1.output_id).is_none());
     assert!(db.is_spent(&c1.output_id));
     assert_eq!(db.get_spent(&c1.output_id).unwrap().amount, 50_000);
+}
+
+#[test]
+fn v2_store_loads_as_external_without_a_change_counter() {
+    use bdk_mweb::{ChangeSetV2, MwebCoinV2, MWEB_STORE_MAGIC_V2};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mweb_v2.db");
+    let coin = sample_coin(3, 9_000);
+    let v2_coin = MwebCoinV2 {
+        output_id: coin.output_id,
+        commitment: coin.commitment,
+        amount: coin.amount,
+        address_index: coin.address_index,
+        blind: coin.blind,
+        shared_secret: coin.shared_secret,
+        spend_key: coin.spend_key,
+        block_height: coin.block_height,
+        is_pegin: coin.is_pegin,
+        leaf_index: coin.leaf_index,
+    };
+    let mut staged = ChangeSetV2 {
+        coins: Default::default(),
+        spent: Default::default(),
+        restored: Default::default(),
+    };
+    staged.coins.insert(coin.output_id, v2_coin);
+    {
+        let mut store = Store::<ChangeSetV2>::create(MWEB_STORE_MAGIC_V2, &path).unwrap();
+        store.append(&staged).unwrap();
+    }
+    let (_store, aggregated) = Store::<ChangeSetV2>::load(MWEB_STORE_MAGIC_V2, &path).unwrap();
+    let upgraded = aggregated.unwrap().upgrade();
+    let loaded = MwebCoinDatabase::from_changeset(upgraded);
+    assert_eq!(
+        loaded.get(&coin.output_id).unwrap().spend_keychain,
+        bdk_mweb::SpendKeychain::External
+    );
+    assert_eq!(loaded.internal_next_change(), 2);
 }

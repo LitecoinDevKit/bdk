@@ -3,6 +3,11 @@
 //! Set `LITECOIND_EXE` and `ELECTRS_LTC_EXE` to absolute paths. When either is missing,
 //! [`try_from_env`] returns `Ok(None)` so callers can skip cleanly.
 //!
+//! `LITECOIN_CORE_LANE=24` selects [`CoreLane::V24`] and reads `LITECOIND_24_EXE`
+//! instead. That lane always gets a fresh temporary datadir and leaves mempool
+//! replacement at the node's default. `LITECOIND_MEMPOOL_REPLACEMENT=1` turns
+//! replacement on for one process when a test actually replaces a transaction.
+//!
 //! This avoids forking `bitcoincore-rpc` / `electrsd`. Esplora is not started here: there is no
 //! packaged regtest Esplora for Litecoin, so Esplora coverage stays on live testnet.
 
@@ -59,7 +64,18 @@ impl RpcClient {
         }
     }
 
+    /// RPC against `/wallet/<name>`. Core 24 requires this once more than one
+    /// wallet is loaded.
+    pub fn call_wallet(&self, wallet: &str, method: &str, params: Value) -> Result<Value> {
+        let url = format!("{}wallet/{wallet}", self.url);
+        self.call_url(&url, method, params)
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_url(&self.url.clone(), method, params)
+    }
+
+    fn call_url(&self, url: &str, method: &str, params: Value) -> Result<Value> {
         let body = json!({
             "jsonrpc": "1.0",
             "id": "bdk_testenv",
@@ -68,7 +84,7 @@ impl RpcClient {
         });
         let response = self
             .agent
-            .post(&self.url)
+            .post(url)
             .header("Content-Type", "application/json")
             .header("Authorization", basic_auth(&self.user, &self.pass))
             .send(&body.to_string())
@@ -122,7 +138,12 @@ impl RpcClient {
         let s = v
             .as_str()
             .ok_or_else(|| anyhow!("getnewaddress(mweb) returned non-string"))?;
-        Ok(Address::from_str(s)?.require_network(Network::Regtest)?)
+        let parsed = Address::from_str(s)?;
+        if parsed.is_valid_for_network(Network::Regtest) {
+            return Ok(parsed.require_network(Network::Regtest)?);
+        }
+        // Core 0.21 regtest still emits `tmweb`, which this crate checks as testnet.
+        Ok(parsed.require_network(Network::Testnet4)?)
     }
 
     /// Wallet `gettransaction` hex (works for wallet txs not yet in the txindex path).
@@ -487,6 +508,83 @@ pub struct LitecoinNodeEnv {
     litecoind: Child,
 }
 
+/// Which `litecoind` the harness spawns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreLane {
+    /// Litecoin Core 0.21 from `LITECOIND_EXE`. Mempool replacement is enabled
+    /// so the transparent helpers' BIP125 sequences can replace a broadcast.
+    V021,
+    /// Litecoin Core 24 from `LITECOIND_24_EXE`. Replacement stays at the node
+    /// default (`-mempoolreplacement` unset, which is off).
+    V24,
+}
+
+/// Lane selected by `LITECOIN_CORE_LANE` (`0.21` or unset, or `24`).
+pub fn core_lane() -> CoreLane {
+    match std::env::var("LITECOIN_CORE_LANE").as_deref() {
+        Err(_) | Ok("0.21") | Ok("21") | Ok("v0.21") => CoreLane::V021,
+        Ok("24") | Ok("v24") | Ok("24.x") => CoreLane::V24,
+        Ok(other) => {
+            panic!("LITECOIN_CORE_LANE must be `0.21` or `24`, got {other:?}")
+        }
+    }
+}
+
+/// HRP for MWEB addresses on this harness lane.
+///
+/// Core 0.21 regtest uses `tmweb`. Core 24 regtest uses `rmweb`.
+pub fn regtest_mweb_hrp() -> bitcoin::address::MwebHrp {
+    match core_lane() {
+        CoreLane::V24 => bitcoin::Network::Regtest.into(),
+        CoreLane::V021 => bitcoin::NetworkKind::Test.into(),
+    }
+}
+
+/// Bech32 prefix (`tmweb1` or `rmweb1`) for addresses from [`regtest_mweb_hrp`].
+pub fn regtest_mweb_address_prefix() -> &'static str {
+    match core_lane() {
+        CoreLane::V24 => "rmweb1",
+        CoreLane::V021 => "tmweb1",
+    }
+}
+
+/// Extra blocks after the confirming block before `getreceivedbyaddress` credits a peg-out.
+///
+/// Core 24 treats the HogEx as immature until `PEGOUT_MATURITY` (6) confirmations,
+/// so depth must reach 7. Core 0.21 credits the peg-out at one confirmation.
+pub fn pegout_wallet_credit_extra_blocks() -> u32 {
+    match core_lane() {
+        CoreLane::V24 => 6,
+        CoreLane::V021 => 0,
+    }
+}
+
+fn litecoind_exe_var(lane: CoreLane) -> &'static str {
+    match lane {
+        CoreLane::V021 => "LITECOIND_EXE",
+        CoreLane::V24 => "LITECOIND_24_EXE",
+    }
+}
+
+fn litecoind_exe_from_env(lane: CoreLane) -> Result<PathBuf> {
+    let var = litecoind_exe_var(lane);
+    std::env::var(var)
+        .map(PathBuf::from)
+        .map_err(|_| anyhow!("{var} is not set; skipping Litecoin node harness"))
+}
+
+/// Replacement is on for the 0.21 lane. The 24 lane leaves the node default
+/// unless this process set `LITECOIND_MEMPOOL_REPLACEMENT=1`.
+fn mempool_replacement_enabled(lane: CoreLane) -> bool {
+    if matches!(
+        std::env::var("LITECOIND_MEMPOOL_REPLACEMENT").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
+        return true;
+    }
+    matches!(lane, CoreLane::V021)
+}
+
 /// Whether the harness node exempts the test client from Core's peer DoS limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerPolicy {
@@ -504,9 +602,8 @@ pub enum PeerPolicy {
 
 impl LitecoinNodeEnv {
     pub fn from_env() -> Result<Self> {
-        let litecoind = std::env::var("LITECOIND_EXE")
-            .map_err(|_| anyhow!("LITECOIND_EXE is not set; skipping Litecoin node harness"))?;
-        Self::spawn(PathBuf::from(litecoind))
+        let lane = core_lane();
+        Self::spawn(litecoind_exe_from_env(lane)?)
     }
 
     pub fn spawn(litecoind_exe: PathBuf) -> Result<Self> {
@@ -591,7 +688,12 @@ impl Drop for LitecoinNodeEnv {
     }
 }
 
-/// Return `Ok(None)` when `LITECOIND_EXE` is unset.
+/// Return `Ok(None)` when the lane's `litecoind` path is unset.
+///
+/// The lane is `LITECOIND_EXE` unless `LITECOIN_CORE_LANE=24`, which reads
+/// `LITECOIND_24_EXE`. Each successful call creates a new temporary datadir.
+/// A caller-supplied datadir is never used: a Core 24 node must not open a
+/// 0.21 directory, because the MWEB database upgrade is one-way.
 ///
 /// Set `REQUIRE_LITECOIND=1` to turn that skip into an error. Silent skipping is
 /// right on a developer machine and dangerous in CI: a job that mis-sets the
@@ -606,9 +708,8 @@ pub fn try_node_from_env() -> Result<Option<LitecoinNodeEnv>> {
 /// Use [`PeerPolicy::RateLimited`] for tests that need to see litecoind enforce a
 /// limit rather than exempt them from it.
 pub fn try_node_from_env_with_policy(policy: PeerPolicy) -> Result<Option<LitecoinNodeEnv>> {
-    let spawned = std::env::var("LITECOIND_EXE")
-        .map_err(|_| anyhow!("LITECOIND_EXE is not set; skipping Litecoin node harness"))
-        .and_then(|exe| LitecoinNodeEnv::spawn_with_policy(PathBuf::from(exe), policy));
+    let spawned = litecoind_exe_from_env(core_lane())
+        .and_then(|exe| LitecoinNodeEnv::spawn_with_policy(exe, policy));
     match spawned {
         Ok(env) => Ok(Some(env)),
         Err(e) => {
@@ -616,7 +717,7 @@ pub fn try_node_from_env_with_policy(policy: PeerPolicy) -> Result<Option<Liteco
             if msg.contains("is not set") {
                 if require_litecoind() {
                     return Err(anyhow!(
-                        "REQUIRE_LITECOIND is set but LITECOIND_EXE is not; \
+                        "REQUIRE_LITECOIND is set but the lane's litecoind path is not; \
                          refusing to skip a node-backed test"
                     ));
                 }
@@ -702,8 +803,12 @@ fn spawn_litecoind(
         .arg(format!(
             "-acceptnonstdtxn={}",
             u8::from(relay_policy() == RelayPolicy::Permissive)
-        ))
-        .arg("-mempoolreplacement=1");
+        ));
+    // A fresh temp datadir is created above. Never read a shared datadir: Core
+    // 24's MWEB node DB upgrade is one-way and must not open a 0.21 directory.
+    if mempool_replacement_enabled(core_lane()) {
+        cmd.arg("-mempoolreplacement=1");
+    }
     if policy == PeerPolicy::Whitelisted {
         // Match Core functional tests: allow MWEB light-client getdata without bans.
         cmd.arg("-whitelist=noban@127.0.0.1");
@@ -744,14 +849,14 @@ fn spawn_litecoind(
 }
 
 impl LitecoinTestEnv {
-    /// Spawn from `LITECOIND_EXE` and `ELECTRS_LTC_EXE`.
+    /// Spawn from the lane's `litecoind` and `ELECTRS_LTC_EXE`.
     pub fn from_env() -> Result<Self> {
-        let litecoind = std::env::var("LITECOIND_EXE")
-            .map_err(|_| anyhow!("LITECOIND_EXE is not set; skipping Litecoin regtest harness"))?;
+        let litecoind = litecoind_exe_from_env(core_lane())
+            .map_err(|_| anyhow!("litecoind is not set; skipping Litecoin regtest harness"))?;
         let electrs = std::env::var("ELECTRS_LTC_EXE").map_err(|_| {
             anyhow!("ELECTRS_LTC_EXE is not set; skipping Litecoin regtest harness")
         })?;
-        Self::spawn(PathBuf::from(litecoind), PathBuf::from(electrs))
+        Self::spawn(litecoind, PathBuf::from(electrs))
     }
 
     pub fn spawn(litecoind_exe: PathBuf, electrs_exe: PathBuf) -> Result<Self> {

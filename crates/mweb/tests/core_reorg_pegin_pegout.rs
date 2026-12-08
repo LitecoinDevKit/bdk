@@ -204,6 +204,9 @@ fn reorg_across_pegin_and_pegout_conserves_value() {
         .send_raw_transaction(&finished.tx)
         .expect("send peg-out");
     let pegout_block = env.mine_blocks(1, &mining).unwrap()[0];
+    // Core 24 withholds the HogEx from getreceivedbyaddress until peg-out maturity.
+    env.mine_blocks(bdk_testenv::pegout_wallet_credit_extra_blocks(), &mining)
+        .unwrap();
 
     sync_and_check(&env, &mut wallet, "after peg-out");
     assert_eq!(wallet.db.balance(), change);

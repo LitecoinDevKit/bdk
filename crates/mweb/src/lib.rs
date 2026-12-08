@@ -52,7 +52,7 @@ pub mod tx_builder;
 
 pub use address::{is_mweb_address, parse_mweb_address, receive_address};
 #[cfg(feature = "persist")]
-pub use changeset::ChangeSet;
+pub use changeset::{ChangeSet, ChangeSetV2, MwebCoinV2, MWEB_STORE_MAGIC_V2, MWEB_STORE_MAGIC_V3};
 pub use coin_db::{MwebBalance, MwebCoin, MwebCoinDatabase, MWEB_PEGIN_MATURITY};
 #[cfg(feature = "encrypt")]
 pub use encrypt::{
@@ -64,7 +64,10 @@ pub use encrypt::{
     open_changeset, open_changeset_with_context, seal_changeset, seal_changeset_with_context,
 };
 pub use error::{BanReason, Error};
-pub use keys::{address_index_tweak, master_keys_from_seed, MasterKeyScheme, MasterKeys};
+pub use keys::{
+    address_index_tweak, master_keys_from_seed, watch_only_mweb_descriptor, ChangePolicy,
+    MasterKeyScheme, MasterKeys, MwebDescriptorList, SpendKeychain,
+};
 #[allow(deprecated)]
 pub use psbt::MwebPsbt;
 pub use psbt::{
@@ -77,8 +80,9 @@ pub use psbt::{
     MWEB_TX_STEALTH_OFFSET_TYPE,
 };
 pub use psbt_fund::{
-    change_from_funded, fund_mweb_pegin, fund_mweb_spend, sign_funded_mweb, sign_funded_mweb_pegin,
-    FundedMwebPegin, FundedMwebPsbt, StagedMwebOutput,
+    change_from_funded, fund_mweb_pegin, fund_mweb_spend, fund_mweb_spend_on,
+    mweb_output_is_unverified, sign_funded_mweb, sign_funded_mweb_pegin, FundedMwebPegin,
+    FundedMwebPsbt, StagedMwebOutput,
 };
 pub use psbt_ltcd::psbt_from_ltcd_v2;
 pub use scan::{

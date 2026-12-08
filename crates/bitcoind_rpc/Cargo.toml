@@ -23,6 +23,7 @@ bdk_core = { path = "../core", version = "0.6.2", default-features = false }
 anyhow = "1"
 bdk_bitcoind_rpc = { path = "." }
 bdk_chain = { path = "../chain" }
+serde_json = "1"
 
 # electrsd's build script (via bdk_testenv) doesn't compile on Windows. Drop this gate, and the
 # tests' `cfg(not(windows))`, once it does.

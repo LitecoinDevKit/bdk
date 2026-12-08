@@ -74,6 +74,7 @@ pub fn mweb_output_from_wire(output: &Output) -> MwebOutput {
         range_proof: Some(output.range_proof.to_vec()),
         signature: Some(output.signature.to_vec()),
         stealth_address: None,
+        amount: None,
         extra_data: if output.message.extra_data.is_empty() {
             None
         } else {
@@ -561,13 +562,11 @@ mod tests {
             tx.mw_tx.as_ref().unwrap().body.inputs[0].output_id,
             coin.output_id
         );
-        // Golden interop: serialize → deserialize preserves origins + maps.
+        // Core 24 does not emit 0x9A/0x9B. They stay in memory and are absent
+        // after a serialize/deserialize round trip. Origins travel in mweb().
         let bytes = funded.psbt.serialize();
         let decoded = Psbt::deserialize(&bytes).unwrap();
-        assert_eq!(
-            decoded.mweb_inputs[0].master_scan_key_origin,
-            funded.psbt.mweb_inputs[0].master_scan_key_origin
-        );
+        assert!(decoded.mweb_inputs[0].master_scan_key_origin.is_none());
         assert_eq!(decoded.mweb_kernels.len(), funded.psbt.mweb_kernels.len());
     }
 
@@ -587,7 +586,7 @@ mod tests {
             fund_mweb_pegin(&keys, 2, 1_000_000, 50_000, NetworkKind::Test, &secp).unwrap();
         assert!(funded.psbt.mweb_inputs.is_empty());
         assert_eq!(funded.psbt.mweb_outputs.len(), 1);
-        let kid = sign_funded_mweb_pegin(&mut funded, &keys, &secp).unwrap();
+        let kid = sign_funded_mweb_pegin(&mut funded, &keys, &secp, false).unwrap();
         assert_eq!(funded.kernel_id, Some(kid));
         assert_eq!(funded.outputs.len(), 1);
         assert!(funded.psbt.mweb_tx_offset.is_some());
@@ -606,5 +605,57 @@ mod tests {
                 .len(),
             66
         );
+    }
+
+    #[test]
+    fn foreign_pegin_kernel_is_refused_unless_trusted() {
+        use crate::psbt_fund::{
+            fund_mweb_pegin, mweb_output_is_unverified, sign_funded_mweb_pegin,
+        };
+        use bitcoin::absolute::LockTime;
+        use bitcoin::transaction::{OutPoint, Sequence, TxIn, TxOut, Version};
+        use bitcoin::{Amount, ScriptBuf};
+        let secp = Secp256k1::new();
+        let keys = MasterKeys::from_seed(
+            &[13u8; 32],
+            Network::Regtest,
+            MasterKeyScheme::LitecoinCore,
+            &secp,
+        )
+        .unwrap();
+        let mut funded =
+            fund_mweb_pegin(&keys, 2, 1_000_000, 50_000, NetworkKind::Test, &secp).unwrap();
+        let mut script = vec![0x59, 0x20];
+        script.extend([0x11u8; 32]);
+        funded.psbt.unsigned_tx.version = Version::TWO;
+        funded.psbt.unsigned_tx.lock_time = LockTime::ZERO;
+        funded.psbt.unsigned_tx.input.push(TxIn {
+            previous_output: OutPoint::default(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: bitcoin::Witness::default(),
+        });
+        funded.psbt.inputs.push(bitcoin::psbt::Input::default());
+        funded.psbt.unsigned_tx.output.push(TxOut {
+            value: Amount::from_sat(1_000_000),
+            script_pubkey: ScriptBuf::from_bytes(script),
+        });
+        funded.psbt.outputs.push(bitcoin::psbt::Output::default());
+        let err = sign_funded_mweb_pegin(&mut funded, &keys, &secp, false).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Policy(ref msg) if msg.contains("MWEB_SIGNER_NOT_TRUSTED"))
+        );
+        funded.psbt.unsigned_tx.output[0].script_pubkey = ScriptBuf::from_bytes({
+            let mut zero = vec![0x59, 0x20];
+            zero.extend([0u8; 32]);
+            zero
+        });
+        let kid = sign_funded_mweb_pegin(&mut funded, &keys, &secp, false).unwrap();
+        assert_ne!(kid, [0u8; 32]);
+        assert!(funded
+            .psbt
+            .mweb_outputs
+            .iter()
+            .any(mweb_output_is_unverified));
     }
 }

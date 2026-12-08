@@ -46,6 +46,8 @@ pub struct StagedMwebOutput {
     pub amount: u64,
     /// When this output is wallet change, the address index.
     pub change_index: Option<u32>,
+    /// Spend keychain of [`Self::change_index`]. External when this is not change.
+    pub change_keychain: crate::keys::SpendKeychain,
 }
 
 /// `raw_blind` opens the output's commitment and `sender_key` balances the
@@ -58,6 +60,7 @@ impl core::fmt::Debug for StagedMwebOutput {
             .field("sender_key", &"<redacted>")
             .field("amount", &self.amount)
             .field("change_index", &self.change_index)
+            .field("change_keychain", &self.change_keychain)
             .finish()
     }
 }
@@ -111,6 +114,31 @@ pub fn fund_mweb_spend(
     network: NetworkKind,
     secp: &Secp256k1<All>,
 ) -> Result<FundedMwebPsbt, Error> {
+    fund_mweb_spend_on(
+        inputs,
+        recipients,
+        pegouts,
+        fee,
+        keys,
+        crate::keys::SpendKeychain::External,
+        change_index,
+        network,
+        secp,
+    )
+}
+
+/// [`fund_mweb_spend`] with an explicit change keychain.
+pub fn fund_mweb_spend_on(
+    inputs: Vec<MwebCoin>,
+    recipients: Vec<(Address, u64)>,
+    pegouts: Vec<(ScriptBuf, u64)>,
+    fee: u64,
+    keys: &MasterKeys,
+    change_keychain: crate::keys::SpendKeychain,
+    change_index: u32,
+    network: NetworkKind,
+    secp: &Secp256k1<All>,
+) -> Result<FundedMwebPsbt, Error> {
     if inputs.is_empty() {
         return Err(Error::MissingCoinSecrets);
     }
@@ -132,7 +160,7 @@ pub fn fund_mweb_spend(
     let mut all_recipients = recipients;
     let mut change_pos = None;
     if change_amount > 0 {
-        let change_addr = keys.address(change_index, network, secp)?;
+        let change_addr = keys.address_on(change_keychain, change_index, network, secp)?;
         change_pos = Some(all_recipients.len());
         all_recipients.push((change_addr, change_amount));
     }
@@ -153,6 +181,11 @@ pub fn fund_mweb_spend(
                 Some(change_index)
             } else {
                 None
+            },
+            change_keychain: if Some(i) == change_pos {
+                change_keychain
+            } else {
+                crate::keys::SpendKeychain::External
             },
         });
     }
@@ -389,6 +422,7 @@ pub fn change_from_funded(
                 .key_exchange_pubkey;
             let (t, spend) = crate::tx_builder::shared_secret_and_spend_for_owned(
                 keys,
+                staged.change_keychain,
                 index,
                 &ke,
                 &staged.output.receiver_public_key,
@@ -405,6 +439,7 @@ pub fn change_from_funded(
                 block_height: None,
                 is_pegin: false,
                 leaf_index: None,
+                spend_keychain: staged.change_keychain,
             }));
         }
     }
@@ -498,6 +533,7 @@ pub fn fund_mweb_pegin(
             sender_key,
             amount: receive_amount,
             change_index: Some(receive_index),
+            change_keychain: crate::keys::SpendKeychain::External,
         }],
         pegin_amount,
         fee,
@@ -508,11 +544,22 @@ pub fn fund_mweb_pegin(
 }
 
 /// Sign a funded peg-in: create output/kernel, set offsets, compute `kernel_id`, scrub.
+///
+/// `trust_mweb_signer` defaults to false at every existing call. Signing is
+/// refused when this matches Core 24 `PSBTFiller::SignScriptInputs`: an
+/// unsigned non-MWEB input is present and a transparent output is already a
+/// peg-in to a non-zero kernel id. A zero kernel id is a placeholder and does
+/// not refuse. This function creates the kernel after the check, so a peg-in
+/// it is about to author is not foreign.
 pub fn sign_funded_mweb_pegin(
     funded: &mut FundedMwebPegin,
     keys: &MasterKeys,
     secp: &Secp256k1<All>,
+    trust_mweb_signer: bool,
 ) -> Result<[u8; 32], Error> {
+    if !trust_mweb_signer && foreign_pegin_blocks_signing(&funded.psbt) {
+        return Err(Error::Policy("MWEB_SIGNER_NOT_TRUSTED".into()));
+    }
     let staged = funded
         .staged_outputs
         .first()
@@ -579,6 +626,7 @@ pub fn sign_funded_mweb_pegin(
         .key_exchange_pubkey;
     let (t, spend) = crate::tx_builder::shared_secret_and_spend_for_owned(
         keys,
+        crate::keys::SpendKeychain::External,
         funded.receive_index,
         &ke,
         &staged.output.receiver_public_key,
@@ -595,9 +643,55 @@ pub fn sign_funded_mweb_pegin(
         block_height: None,
         is_pegin: true,
         leaf_index: None,
+        spend_keychain: crate::keys::SpendKeychain::External,
     }];
     funded.kernel_id = Some(kid);
 
     scrub_sensitive_fields(&mut funded.psbt);
     Ok(kid)
+}
+
+/// Core `decodepsbt` sets `unverified` when the MWEB output is already signed.
+/// The commitment hides the amount and the address, so those values are only
+/// what the PSBT states.
+pub fn mweb_output_is_unverified(output: &crate::psbt::MwebPsbtOutput) -> bool {
+    output.signature.as_ref().is_some_and(|sig| !sig.is_empty())
+}
+
+/// True when Core would return `MWEB_SIGNER_NOT_TRUSTED` before script signing.
+fn foreign_pegin_blocks_signing(psbt: &Psbt) -> bool {
+    let unsigned_script_input = psbt.inputs.iter().any(|input| {
+        input
+            .final_script_sig
+            .as_ref()
+            .is_none_or(|script| script.is_empty())
+            && input.final_script_witness.is_none()
+    });
+    if !unsigned_script_input {
+        return false;
+    }
+    psbt.unsigned_tx
+        .output
+        .iter()
+        .any(|output| non_zero_pegin_kernel(&output.script_pubkey).is_some())
+}
+
+/// Witness v9 program, when it names a kernel. An all-zero program is the
+/// placeholder Core ignores.
+fn non_zero_pegin_kernel(script: &bitcoin::Script) -> Option<[u8; 32]> {
+    use bitcoin::blockdata::script::witness_version::WitnessVersion;
+    if script.witness_version() != Some(WitnessVersion::V9) {
+        return None;
+    }
+    let bytes = script.as_bytes();
+    if bytes.len() != 34 || bytes[1] != 0x20 {
+        return None;
+    }
+    let mut kernel = [0u8; 32];
+    kernel.copy_from_slice(&bytes[2..]);
+    if kernel == [0u8; 32] {
+        None
+    } else {
+        Some(kernel)
+    }
 }

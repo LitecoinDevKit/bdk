@@ -29,6 +29,12 @@ pub struct ChangeSet {
     /// Coins moved back from spent to unspent; their snapshot is in `coins`.
     #[serde(default)]
     pub restored: BTreeSet<[u8; 32]>,
+    /// Next Core 24 internal change index after this delta. `None` means this
+    /// delta does not move the counter. The stored value is the next index to
+    /// allocate, and it is always `>= 2` once the wallet has created a Core 24
+    /// change address.
+    #[serde(default)]
+    pub internal_next_change: Option<u32>,
 }
 
 impl Merge for ChangeSet {
@@ -50,12 +56,127 @@ impl Merge for ChangeSet {
         self.restored.extend(other.restored);
         let spent = &self.spent;
         self.restored.retain(|id| !spent.contains_key(id));
+        self.internal_next_change = match (self.internal_next_change, other.internal_next_change) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+    }
+
+    fn is_empty(&self) -> bool {
+        self.coins.is_empty()
+            && self.spent.is_empty()
+            && self.restored.is_empty()
+            && self.internal_next_change.is_none()
+    }
+}
+
+/// Bincode layout of `bdk_mweb_v2` changesets, before `spend_keychain`.
+///
+/// New stores use [`ChangeSet`] and magic `bdk_mweb_v3`. Load a v2 file with
+/// this type, then [`ChangeSetV2::upgrade`].
+#[cfg(feature = "persist")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChangeSetV2 {
+    /// Upsert unspent coins by output id.
+    #[serde(default)]
+    pub coins: BTreeMap<[u8; 32], MwebCoinV2>,
+    /// Spent coin snapshots by output id.
+    #[serde(default)]
+    pub spent: BTreeMap<[u8; 32], MwebCoinV2>,
+    /// Output ids whose spend was undone.
+    #[serde(default)]
+    pub restored: BTreeSet<[u8; 32]>,
+}
+
+/// Coin record written by `bdk_mweb_v2`.
+#[cfg(feature = "persist")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MwebCoinV2 {
+    /// Output id.
+    pub output_id: [u8; 32],
+    /// Output commitment.
+    #[serde(with = "crate::serde_util::bytes33")]
+    pub commitment: [u8; 33],
+    /// Value in litoshis.
+    pub amount: u64,
+    /// Address index on the external spend key.
+    pub address_index: u32,
+    /// Output blind.
+    pub blind: [u8; 32],
+    /// Shared secret used to rewind the output.
+    pub shared_secret: [u8; 32],
+    /// Spend scalar, when the wallet can spend this coin.
+    pub spend_key: Option<[u8; 32]>,
+    /// Confirming block height, if known.
+    #[serde(default)]
+    pub block_height: Option<u32>,
+    /// Created by a peg-in kernel.
+    #[serde(default)]
+    pub is_pegin: bool,
+    /// Leaf index in the output PMMR, if known.
+    #[serde(default)]
+    pub leaf_index: Option<u64>,
+}
+
+#[cfg(feature = "persist")]
+impl MwebCoinV2 {
+    fn upgrade(self) -> crate::coin_db::MwebCoin {
+        crate::coin_db::MwebCoin {
+            output_id: self.output_id,
+            commitment: self.commitment,
+            amount: self.amount,
+            address_index: self.address_index,
+            blind: self.blind,
+            shared_secret: self.shared_secret,
+            spend_key: self.spend_key,
+            block_height: self.block_height,
+            is_pegin: self.is_pegin,
+            leaf_index: self.leaf_index,
+            spend_keychain: crate::keys::SpendKeychain::External,
+        }
+    }
+}
+
+#[cfg(feature = "persist")]
+impl Merge for ChangeSetV2 {
+    fn merge(&mut self, other: Self) {
+        self.coins.extend(other.coins);
+        self.spent.extend(other.spent);
+        self.restored.extend(other.restored);
     }
 
     fn is_empty(&self) -> bool {
         self.coins.is_empty() && self.spent.is_empty() && self.restored.is_empty()
     }
 }
+
+#[cfg(feature = "persist")]
+impl ChangeSetV2 {
+    /// Coins become external (`…/1'`). The internal change counter is unset.
+    pub fn upgrade(self) -> ChangeSet {
+        ChangeSet {
+            coins: self
+                .coins
+                .into_iter()
+                .map(|(id, c)| (id, c.upgrade()))
+                .collect(),
+            spent: self
+                .spent
+                .into_iter()
+                .map(|(id, c)| (id, c.upgrade()))
+                .collect(),
+            restored: self.restored,
+            internal_next_change: None,
+        }
+    }
+}
+
+/// File-store magic for changesets that include `spend_keychain` and the
+/// internal change counter.
+pub const MWEB_STORE_MAGIC_V3: &[u8] = b"bdk_mweb_v3";
+/// File-store magic for the previous coin layout. Decode with [`ChangeSetV2`].
+pub const MWEB_STORE_MAGIC_V2: &[u8] = b"bdk_mweb_v2";
 
 #[cfg(test)]
 mod tests {
@@ -73,6 +194,7 @@ mod tests {
             block_height: None,
             is_pegin: false,
             leaf_index: None,
+            spend_keychain: crate::keys::SpendKeychain::External,
         }
     }
 

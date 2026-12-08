@@ -32,24 +32,37 @@ use crate::keys::MasterKeys;
 /// Default gap limit for precomputed spend pubkeys `B_i`.
 pub const DEFAULT_GAP_LIMIT: u32 = 20;
 
-/// Gap-limited map of `B_i` (compressed) → address index for ownership lookup.
+/// Gap-limited map of `B_i` (compressed) → spend keychain and address index.
 #[derive(Debug, Clone)]
 pub struct AddressBook {
-    by_spend_pk: BTreeMap<[u8; 33], u32>,
+    by_spend_pk: BTreeMap<[u8; 33], (crate::keys::SpendKeychain, u32)>,
     gap_limit: u32,
 }
 
 impl AddressBook {
-    /// Precompute `B_i` for indices `0..gap_limit`.
+    /// Precompute spend pubkeys for scanning.
+    ///
+    /// External indices `0` and `1` are always present, even when `gap_limit`
+    /// is smaller and even for a Core 24 key set, so historical change and
+    /// peg-ins on `m/0'/100'/1'` stay visible. When `keys` has an internal
+    /// spend key, the same window is built on that chain too.
     pub fn from_keys(
         keys: &MasterKeys,
         gap_limit: u32,
         secp: &Secp256k1<All>,
     ) -> Result<Self, Error> {
+        use crate::keys::SpendKeychain;
         let mut by_spend_pk = BTreeMap::new();
-        for i in 0..gap_limit {
-            let (_, b_i) = keys.stealth_pubkeys(i, secp)?;
-            by_spend_pk.insert(b_i.serialize(), i);
+        let window = gap_limit.max(2);
+        for i in 0..window {
+            let (_, b_i) = keys.stealth_pubkeys_on(SpendKeychain::External, i, secp)?;
+            by_spend_pk.insert(b_i.serialize(), (SpendKeychain::External, i));
+        }
+        if keys.change_spend.is_some() {
+            for i in 0..window {
+                let (_, b_i) = keys.stealth_pubkeys_on(SpendKeychain::Internal, i, secp)?;
+                by_spend_pk.insert(b_i.serialize(), (SpendKeychain::Internal, i));
+            }
         }
         Ok(Self {
             by_spend_pk,
@@ -62,8 +75,8 @@ impl AddressBook {
         self.gap_limit
     }
 
-    /// Look up address index by spend pubkey `B_i`.
-    pub fn index_of(&self, spend_pk: &PublicKey) -> Option<u32> {
+    /// Look up spend keychain and address index by spend pubkey `B_i`.
+    pub fn index_of(&self, spend_pk: &PublicKey) -> Option<(crate::keys::SpendKeychain, u32)> {
         self.by_spend_pk.get(&spend_pk.serialize()).copied()
     }
 }
@@ -79,11 +92,11 @@ fn lookup_spend_pubkey(
     ko: &PublicKey,
     out_key: &[u8; 32],
     secp: &Secp256k1<All>,
-) -> Result<Option<(u32, PublicKey)>, Error> {
+) -> Result<Option<(crate::keys::SpendKeychain, u32, PublicKey)>, Error> {
     let inv = crate::crypto::scalar_inverse(out_key)?;
     let inv_scalar = Scalar::from_be_bytes(inv).map_err(|_| Error::InvalidTweak)?;
     let b_i = ko.mul_tweak(secp, &inv_scalar)?;
-    Ok(book.index_of(&b_i).map(|idx| (idx, b_i)))
+    Ok(book.index_of(&b_i).map(|(chain, idx)| (chain, idx, b_i)))
 }
 
 #[cfg(not(feature = "zkp"))]
@@ -92,12 +105,12 @@ fn lookup_spend_pubkey(
     ko: &PublicKey,
     out_key: &[u8; 32],
     secp: &Secp256k1<All>,
-) -> Result<Option<(u32, PublicKey)>, Error> {
+) -> Result<Option<(crate::keys::SpendKeychain, u32, PublicKey)>, Error> {
     let out_key_scalar = Scalar::from_be_bytes(*out_key).map_err(|_| Error::InvalidTweak)?;
-    for (ref_b, &idx) in &book.by_spend_pk {
+    for (ref_b, &(chain, idx)) in &book.by_spend_pk {
         let b_i = PublicKey::from_slice(ref_b)?;
         if b_i.mul_tweak(secp, &out_key_scalar)? == *ko {
-            return Ok(Some((idx, b_i)));
+            return Ok(Some((chain, idx, b_i)));
         }
     }
     Ok(None)
@@ -154,7 +167,8 @@ pub fn rewind_output(
     // Ko = B_i · H(OUT_KEY||t)  →  B_i = Ko · H(OUT_KEY||t)⁻¹, then a single
     // address-book lookup. Cost is independent of the book size, so large
     // gap limits are free here (the map only costs memory).
-    let (address_index, b_i) = match lookup_spend_pubkey(book, &ko, &out_key, secp)? {
+    let (spend_keychain, address_index, b_i) = match lookup_spend_pubkey(book, &ko, &out_key, secp)?
+    {
         Some(hit) => hit,
         None => return Ok(None),
     };
@@ -195,7 +209,7 @@ pub fn rewind_output(
     }
 
     let spend_key = {
-        let b_i_sk = keys.spend_key_at(address_index)?;
+        let b_i_sk = keys.spend_key_on(spend_keychain, address_index)?;
         let factor = Scalar::from_be_bytes(out_key).map_err(|_| Error::InvalidTweak)?;
         Some(b_i_sk.mul_tweak(&factor)?.secret_bytes())
     };
@@ -211,6 +225,7 @@ pub fn rewind_output(
         block_height: None,
         is_pegin: false,
         leaf_index: None,
+        spend_keychain,
     }))
 }
 
@@ -469,6 +484,9 @@ mod tests {
             master_fingerprint: Fingerprint::from([0u8; 4]),
             scan_path: DerivationPath::default(),
             spend_path: DerivationPath::default(),
+            change_spend: None,
+            change_spend_path: None,
+            change_policy: crate::keys::ChangePolicy::Legacy,
         }
     }
 
@@ -699,5 +717,42 @@ mod tests {
             assert_eq!(go_coin.amount, amount);
             assert_eq!(go_coin.address_index, index);
         }
+    }
+
+    #[test]
+    fn core24_book_keeps_external_reserved_indices() {
+        use crate::keys::SpendKeychain;
+        let secp = Secp256k1::new();
+        let seed = [9u8; 32];
+        let legacy = MasterKeys::from_seed(
+            &seed,
+            Network::Regtest,
+            MasterKeyScheme::LitecoinCore,
+            &secp,
+        )
+        .unwrap();
+        let core24 = MasterKeys::from_seed_core24(&seed, Network::Regtest, &secp).unwrap();
+        assert_eq!(
+            legacy.spend_key_at(0).unwrap().secret_bytes(),
+            core24.spend_key_at(0).unwrap().secret_bytes()
+        );
+        assert_ne!(
+            core24
+                .spend_key_on(SpendKeychain::Internal, 2)
+                .unwrap()
+                .secret_bytes(),
+            core24.spend_key_at(2).unwrap().secret_bytes()
+        );
+        let book = AddressBook::from_keys(&core24, 0, &secp).unwrap();
+        let (_, ext0) = core24.stealth_pubkeys(0, &secp).unwrap();
+        let (_, ext1) = core24.stealth_pubkeys(1, &secp).unwrap();
+        let (_, int2) = core24
+            .stealth_pubkeys_on(SpendKeychain::Internal, 2, &secp)
+            .unwrap();
+        assert_eq!(book.index_of(&ext0), Some((SpendKeychain::External, 0)));
+        assert_eq!(book.index_of(&ext1), Some((SpendKeychain::External, 1)));
+        assert_eq!(book.index_of(&int2), None);
+        let wide = AddressBook::from_keys(&core24, 4, &secp).unwrap();
+        assert_eq!(wide.index_of(&int2), Some((SpendKeychain::Internal, 2)));
     }
 }

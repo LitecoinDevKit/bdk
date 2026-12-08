@@ -37,6 +37,7 @@ fn coin() -> MwebCoin {
         block_height: Some(500),
         is_pegin: false,
         leaf_index: None,
+        spend_keychain: bdk_mweb::SpendKeychain::External,
     }
 }
 
